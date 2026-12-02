@@ -66,6 +66,7 @@ std::map<CSteamID, Steam_Message_Connection>::iterator Steam_Networking_Messages
         con.remote_identity = identityRemote;
         con.id = id_counter;
         connections[identityRemote.GetSteamID()] = con;
+        closed_remote_ids.erase(identityRemote.GetSteamID()); // a new session with this peer starts
 
         Common_Message msg;
         msg.set_source_id(settings->get_local_steam_id().ConvertToUint64());
@@ -217,6 +218,12 @@ int Steam_Networking_Messages::ReceiveMessagesOnChannel( int nLocalChannel, Stea
     int message_counter = 0;
 
     for (auto & conn : connections) {
+        // Like real Steam: an incoming session stays "connecting" until the app accepts it
+        // (AcceptSessionWithUser, usually from the SessionRequest_t handler, or by sending to
+        // the peer). Hold its data until then, otherwise a game can read a peer's first packets
+        // before it has been told the peer exists (SessionRequest_t is posted with a 2 ms delay).
+        if (!conn.second.accepted) continue;
+
         auto chan = conn.second.data.find(nLocalChannel);
         if (chan != conn.second.data.end()) {
             while (!chan->second.empty() && message_counter < nMaxMessages) {
@@ -293,6 +300,12 @@ bool Steam_Networking_Messages::CloseSessionWithUser( const SteamNetworkingIdent
     msg.mutable_networking_messages()->set_channel(0);
     msg.mutable_networking_messages()->set_id_from(conn->second.id);
     network->sendTo(&msg, true);
+
+    // remember the remote connection id, so messages the peer still had in flight for this
+    // session are not taken for a new session (see Callback())
+    if (conn->second.remote_id != 0) {
+        closed_remote_ids[conn->first] = conn->second.remote_id;
+    }
 
     connections.erase(conn);
     return true;
@@ -388,6 +401,7 @@ void Steam_Networking_Messages::Callback(Common_Message *msg)
 
         if (msg->low_level().type() == Low_Level::DISCONNECT) {
             end_connection((uint64)msg->source_id());
+            closed_remote_ids.erase((uint64)msg->source_id()); // peer is gone, its connection ids may be reused
         }
     }
 
@@ -412,7 +426,23 @@ void Steam_Networking_Messages::Callback(Common_Message *msg)
             end_connection((uint64)msg->source_id());
         }
 
+        bool late_data = false;
         if (msg->networking_messages().type() == Networking_Messages::DATA) {
+            // DATA that was in flight when we closed the session with CloseSessionWithUser() still
+            // carries that session's connection id. Drop it instead of turning it into a new incoming
+            // session: the peer closes its side right after, and the dead entry left behind made every
+            // later SendMessageToUser() to that peer fail with k_EResultNoConnection until restart.
+            auto closed = closed_remote_ids.find((uint64)msg->source_id());
+            late_data = closed != closed_remote_ids.end() &&
+                closed->second == msg->networking_messages().id_from() &&
+                connections.find((uint64)msg->source_id()) == connections.end();
+            if (late_data) {
+                PRINT_DEBUG("dropping late DATA from closed session with %llu (remote id %u)",
+                    (unsigned long long)msg->source_id(), msg->networking_messages().id_from());
+            }
+        }
+
+        if (msg->networking_messages().type() == Networking_Messages::DATA && !late_data) {
             // CONNECTION_NEW and the first DATA are sent as two independent
             // messages with no ordering guarantee between them, so DATA can
             // arrive first. It carries the same id_from that CONNECTION_NEW

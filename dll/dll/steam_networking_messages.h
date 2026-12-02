@@ -44,6 +44,8 @@ public ISteamNetworkingMessages
     class RunEveryRunCB *run_every_runcb{};
 
     std::map<CSteamID, Steam_Message_Connection> connections{};
+    // remote connection id of sessions closed with CloseSessionWithUser(), per peer
+    std::map<CSteamID, unsigned> closed_remote_ids{};
     std::list<Common_Message> incoming_data{};
 
     unsigned id_counter = 0;
